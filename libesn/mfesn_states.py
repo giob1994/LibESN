@@ -8,7 +8,7 @@ from numpy import linalg as npLA
 
 from libesn.ufuncs import *
 from libesn.datautils import *
-from libesn.datetime import closest_past_date
+from libesn.datetime import closest_past_date, past_positions
 from libesn.esn_states import *
 
 # Base
@@ -83,20 +83,18 @@ def mf_dt_states_to_matrix(states, ref_dates, states_join, states_lags=None):
         mf_X_dates = []
 
         # High-frequency states are aligned, i.e. for each frequency
-        # only the closest past / contemporary state to the low-freuency 
+        # only the closest past / contemporary state to the low-freuency
         # target is used as regressor.
         p = 0
         for j, Xj in enumerate(states):
-            kt = 0
-            cpdl_j = []
-            for t, lf_date_t in enumerate(ref_dates):
-                cpd, kt = closest_past_date(Xj.index, lf_date_t, cutoff=kt)
-                mf_X[t,p:(p + N[j])] = np.squeeze(Xj.loc[cpd])
-                # save slice date
-                cpdl_j.append(cpd)
+            Xj_arr = Xj.to_numpy()
+            pos = past_positions(Xj.index, ref_dates)
+            if np.any(pos < 0):
+                raise ValueError("No past state available for some reference date")
+            mf_X[:, p:(p + N[j])] = Xj_arr[pos]
             p += N[j]
             # save alignment dates
-            mf_X_dates.append(pd.to_datetime(cpdl_j))
+            mf_X_dates.append(Xj.index[pos])
 
     elif states_join == "lagstack":
         lags = [int(l) for l in states_lags]
@@ -104,32 +102,29 @@ def mf_dt_states_to_matrix(states, ref_dates, states_join, states_lags=None):
         mf_X_dates = []
 
         # High-frequency states are stacked with lags, i.e. for each frequency
-        # the closest past / contemporary state to the low-freuency 
+        # the closest past / contemporary state to the low-freuency
         # target + lagged states are used together as regressors.
         p = 0
         for j, Xj in enumerate(states):
-            kt = 0
-            cpdl_j = []
+            Xj_arr = Xj.to_numpy()
+            pos = past_positions(Xj.index, ref_dates)
+            if np.any(pos < 0):
+                raise ValueError("No past state available for some reference date")
             block_w = N[j] * (1 + lags[j])
-            for t, lf_date_t in enumerate(ref_dates):
-                cpd, kt = closest_past_date(Xj.index, lf_date_t, cutoff=kt)
-                mf_X[t,p:(p + N[j])] = np.squeeze(Xj.loc[cpd])
-                # save slice date (only first)
-                cpdl_j.append(cpd)
-                # lags
-                q = p + N[j]
-                for l in range(lags[j]):
-                    if kt - l - 1 >= 0:
-                        cpd_lag = Xj.index[kt-l-1]
-                        mf_X[t,q:(q + N[j])] = np.squeeze(Xj.loc[cpd_lag])
-                    # else: leave NaN (not enough history)
-                    q += N[j]
+            mf_X[:, p:(p + N[j])] = Xj_arr[pos]
+            q = p + N[j]
+            for l in range(lags[j]):
+                pos_l = pos - l - 1
+                valid = pos_l >= 0
+                # where history is missing, leave NaN (no wraparound)
+                mf_X[valid, q:(q + N[j])] = Xj_arr[pos_l[valid]]
+                q += N[j]
             p += block_w
-            # save alignment dates
-            mf_X_dates.append(pd.to_datetime(cpdl_j))
+            # save alignment dates (first block only)
+            mf_X_dates.append(Xj.index[pos])
 
     else:
-        raise ValueError("Multifrequency state joining method not defined") 
+        raise ValueError("Multifrequency state joining method not defined")
 
     return mf_X, mf_X_dates
 

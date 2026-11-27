@@ -25,6 +25,17 @@ class TestBaseUfuncs:
         assert np.allclose(softplus(x), np.log(1 + np.exp(x)))
         assert np.all(softplus(x) >= 0)
 
+    def test_softplus_large_args_stable(self):
+        # regression: naive log(1+exp(A)) overflows to inf for A >~ 710
+        x = np.array([-1000.0, -100.0, 0.0, 100.0, 1000.0])
+        out = softplus(x)
+        assert np.isfinite(out).all()
+        # softplus(x) ~ max(x, 0) for large |x|
+        assert np.allclose(out[3:], x[3:])
+        assert out[0] < 1e-10 and out[1] < 1e-10
+        assert np.isclose(out[2], np.log(2))
+        assert np.allclose(nb_softplus(x), out)
+
     def test_vech_matrh_roundtrip(self):
         # vech/matrh operate on the lower triangle, column-wise
         rng = np.random.default_rng(0)

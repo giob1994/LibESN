@@ -3,9 +3,27 @@ import pandas as pd
 
 def _date_values(list_date):
     """Sorted 1D numpy array of (datetime64 or numeric) values, plus a base-date caster."""
-    vals = np.asarray(list_date)
+    vals = list_date.values if hasattr(list_date, "values") else np.asarray(list_date)
+    vals = np.asarray(vals)
     cast = np.datetime64 if np.issubdtype(vals.dtype, np.datetime64) else (lambda x: x)
     return vals, cast
+
+def _as_index_values(ref_dates, like_vals):
+    """Convert ref_dates to a numpy array comparable with like_vals (e.g. datetime64)."""
+    ref_vals = np.asarray(ref_dates)
+    if np.issubdtype(like_vals.dtype, np.datetime64) and not np.issubdtype(ref_vals.dtype, np.datetime64):
+        ref_vals = np.asarray(pd.DatetimeIndex(ref_vals))
+    return ref_vals
+
+def past_positions(index, ref_dates):
+    """
+    Vectorized closest-past lookup: for each date in ref_dates, the position of the
+    closest past (or contemporary) entry in the sorted `index` (O(log n) per date).
+    Returns -1 where no past entry exists.
+    """
+    idx_vals, _ = _date_values(index)
+    ref_vals = _as_index_values(ref_dates, idx_vals)
+    return np.searchsorted(idx_vals, ref_vals, side='right') - 1
 
 def closest_past_date(list_date, base_date, cutoff=0, strict=False):
     """
@@ -66,11 +84,12 @@ def pd_infer_periods(freq, periods=10**3, scale=100):
     # NOTE: the above is too convoluted, use diffs 
     while True:
         try:
-            test_series = pd.Series(data=pd.date_range('1970-01-01', freq=freq, periods=periods))
+            # 3 points are enough to infer the (constant) period
+            test_series = pd.Series(data=pd.date_range('1970-01-01', freq=freq, periods=min(3, int(periods))))
             break
         # reduce periods if too large
-        except (pd.errors.OutOfBoundsDatetime, OverflowError, ValueError): 
-            periods = periods / 10
+        except (pd.errors.OutOfBoundsDatetime, OverflowError, ValueError, TypeError):
+            periods = max(1, int(periods / 10))
     return test_series.diff().max()
 
 def pd_max_2freq(f1, f2):

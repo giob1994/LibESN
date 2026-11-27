@@ -122,3 +122,35 @@ class TestIterateGenerate:
         D = C @ W.T
         manual = iterate_state(X[3, :], length, np.tanh, A, D, zeta, 0.9, 1.0, 0.2)
         assert np.allclose(Xg[0].T, manual)
+
+    def test_generate_batched_tanh_matches_iter_state(self, pars, W):
+        # tanh path now uses the batched nb_generate_tanh; must equal per-start iter_state
+        A, C, zeta, inp = pars
+        X = states(inp, np.tanh, A, C, zeta, rho=0.9, gamma=1.3, leak=0.2)
+        length = 6
+        starts = [0, 5, 17, 40]
+        Xg = generate(X, length=length, W=W, map=np.tanh, A=A, C=C, zeta=zeta,
+                      rho=0.9, gamma=1.3, leak=0.2, states_slice=starts)
+        D = C @ W.T
+        for i, t in enumerate(starts):
+            manual = iterate_state(X[t, :], length, np.tanh, A, D, zeta, 0.9, 1.3, 0.2)
+            assert np.allclose(Xg[i].T, manual)
+
+    def test_generate_batched_linear_matches_iter_state(self, pars, W):
+        A, C, zeta, inp = pars
+        X = states(inp, identity, A, C, zeta, rho=0.9, gamma=1.3, leak=0.2)
+        length = 5
+        starts = [2, 9, 30]
+        Xg = generate(X, length=length, W=W, map=identity, A=A, C=C, zeta=zeta,
+                      rho=0.9, gamma=1.3, leak=0.2, states_slice=starts)
+        D = C @ W.T
+        for i, t in enumerate(starts):
+            manual = iterate_state(X[t, :], length, identity, A, D, zeta, 0.9, 1.3, 0.2)
+            assert np.allclose(Xg[i].T, manual)
+
+    def test_generate_stride_start(self, pars, W):
+        A, C, zeta, inp = pars
+        X = states(inp, np.tanh, A, C, zeta, rho=0.9, gamma=1.0, leak=0.2)
+        Xg = generate(X, length=3, W=W, map=np.tanh, A=A, C=C, zeta=zeta,
+                      rho=0.9, gamma=1.0, leak=0.2, start=1, stride=7)
+        assert Xg.shape == (len(range(1, T, 7)), N, 3)

@@ -6,6 +6,14 @@ import numpy as np
 from libesn.datautils import *
 from libesn.validation import *
 from libesn.datetime import *
+from libesn.datetime import past_positions
+
+def _align_positions(index, ref_dates):
+    """Vectorized closest-past positions of ref_dates in a sorted index."""
+    pos = past_positions(index, ref_dates)
+    if np.any(pos < 0):
+        raise ValueError("No past state available for some reference date")
+    return pos
 from libesn.esn_states import *
 from libesn.mfesn import MFESN
 from libesn.mfesn_states import mf_dt_states, mf_dt_states_to_matrix
@@ -230,10 +238,10 @@ def mfDirectHighFreqForecast(
 
         p = 0
         for j, Xfhffj in enumerate(Xfhff):
-            cpd, _ = closest_past_date(Xfhffj.index, max_freq_dates[-1])
-            hff_X[0,p:(p + mfmodel.N[j])] = np.squeeze(Xfhffj.loc[cpd])
+            pos = _align_positions(Xfhffj.index, [max_freq_dates[-1]])
+            hff_X[0,p:(p + mfmodel.N[j])] = Xfhffj.to_numpy()[pos[0]]
             # save slice date
-            hff_X_dates.append(cpd)
+            hff_X_dates.append(Xfhffj.index[pos[0]])
             p += mfmodel.N[j]
 
         hfforecast_dates = [max_freq_dates[-1]]
@@ -266,16 +274,11 @@ def mfDirectHighFreqForecast(
 
         p = 0
         for j, Xfnj in enumerate(Xfhff):
-            kt = 0
-            cpdl_j = []
-            for t, hf_date_t in enumerate(max_freq_dates):
-                cpd, kt = closest_past_date(Xfnj.index, hf_date_t, cutoff=kt)
-                hff_X[t,p:(p + mfmodel.N[j])] = np.squeeze(Xfnj.loc[cpd])
-                # save slice date
-                cpdl_j.append(cpd)
+            pos = _align_positions(Xfnj.index, max_freq_dates)
+            hff_X[:,p:(p + mfmodel.N[j])] = Xfnj.to_numpy()[pos]
             p += mfmodel.N[j]
             # save alignment dates
-            hff_X_dates.append(pd.to_datetime(cpdl_j))
+            hff_X_dates.append(Xfnj.index[pos])
 
         hfforecast_dates = max_freq_dates
 
@@ -447,10 +450,10 @@ def mfNowcast(
 
         p = 0
         for j, Xfnj in enumerate(Xfn):
-            cpd, _ = closest_past_date(Xfnj.index, max_freq_dates[-1])
-            n_X[0,p:(p + mfmodel.N[j])] = np.squeeze(Xfnj.loc[cpd])
+            pos = _align_positions(Xfnj.index, [max_freq_dates[-1]])
+            n_X[0,p:(p + mfmodel.N[j])] = Xfnj.to_numpy()[pos[0]]
             # save slice date
-            n_X_dates.append(cpd)
+            n_X_dates.append(Xfnj.index[pos[0]])
             p += mfmodel.N[j]
 
         nowcast_dates = [max_freq_dates[-1]]
@@ -475,16 +478,11 @@ def mfNowcast(
 
         p = 0
         for j, Xfnj in enumerate(Xfn):
-            kt = 0
-            cpdl_j = []
-            for t, hf_date_t in enumerate(max_freq_dates):
-                cpd, kt = closest_past_date(Xfnj.index, hf_date_t, cutoff=kt)
-                n_X[t,p:(p + mfmodel.N[j])] = np.squeeze(Xfnj.loc[cpd])
-                # save slice date
-                cpdl_j.append(cpd)
+            pos = _align_positions(Xfnj.index, max_freq_dates)
+            n_X[:,p:(p + mfmodel.N[j])] = Xfnj.to_numpy()[pos]
             p += mfmodel.N[j]
             # save alignment dates
-            n_X_dates.append(pd.to_datetime(cpdl_j))
+            n_X_dates.append(Xfnj.index[pos])
 
         nowcast_dates = max_freq_dates
 

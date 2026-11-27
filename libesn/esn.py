@@ -17,6 +17,14 @@ from libesn.matgen import matrixGenerator
 from rich.table import Table
 from rich import box
 
+def _spec(d, key, default=None):
+    """Read `key` from a spec given as a dict or as an object with attributes."""
+    if d is None:
+        return default
+    if isinstance(d, dict):
+        return d.get(key, default)
+    return getattr(d, key, default)
+
 class stateParameters:
     r""" 
     Collection of state parameters for an ESN model.
@@ -164,53 +172,54 @@ class ESN:
         self.K = pars.K
 
     def setup(
-        self, 
+        self,
         A: dict,
         C: dict,
         zeta: dict = None,
-        rho: Union[int, float, np.ndarray] = 0, 
-        gamma: Union[int, float, np.ndarray] = 1, 
+        rho: Union[int, float, np.ndarray] = 0,
+        gamma: Union[int, float, np.ndarray] = 1,
         leak: Union[int, float, np.ndarray] = 0,
     ) -> None:
         """
-        Generate ESN parameters from dictionaries describing reservoir matrix shapes,
+        Generate ESN parameters from specifications describing reservoir matrix shapes,
         normalizations and distributions as well as hyperparameters.
 
-        + `A` and `C` must be dictionaries with keys `shape`, `dist`, `sparsity`, `normalize` and `options`.
-        + `zeta` is optional, can be either `None` *or* a dictionary with the same keys 
-        as `A` and `C`.
+        + `A` and `C` must be dictionaries (or objects with attributes) with keys
+          `shape`, `dist`, `sparsity`, `normalize`, `options` and `seed`.
+        + `zeta` is optional, can be either `None` *or* a specification with the same keys
+          as `A` and `C`.
         + `rho`, `gamma` and `leak` are optional. Defaults are 0, 1 and 0 respectively.
         """
         A_mat = matrixGenerator(
-            shape=A.shape,
-            dist=A.dist,
-            sparsity=A.sparsity,
-            normalize=A.normalize,
-            options=A.options,
-            seed=A.seed,
+            shape=_spec(A, 'shape'),
+            dist=_spec(A, 'dist', 'normal'),
+            sparsity=_spec(A, 'sparsity'),
+            normalize=_spec(A, 'normalize'),
+            options=_spec(A, 'options'),
+            seed=_spec(A, 'seed'),
         )
         self.pars.A = A_mat
 
         C_mat = matrixGenerator(
-            shape=C.shape,
-            dist=C.dist,
-            sparsity=C.sparsity,
-            normalize=C.normalize,
-            options=C.options,
-            seed=C.seed,
+            shape=_spec(C, 'shape'),
+            dist=_spec(C, 'dist', 'normal'),
+            sparsity=_spec(C, 'sparsity'),
+            normalize=_spec(C, 'normalize'),
+            options=_spec(C, 'options'),
+            seed=_spec(C, 'seed'),
         )
         self.pars.C = C_mat
 
         if not zeta is None:
             zeta_mat = matrixGenerator(
-            shape=zeta.shape,
-            dist=zeta.dist,
-            sparsity=zeta.sparsity,
-            normalize=zeta.normalize,
-            options=zeta.options,
-            seed=zeta.seed,
+            shape=_spec(zeta, 'shape'),
+            dist=_spec(zeta, 'dist', 'normal'),
+            sparsity=_spec(zeta, 'sparsity'),
+            normalize=_spec(zeta, 'normalize'),
+            options=_spec(zeta, 'options'),
+            seed=_spec(zeta, 'seed'),
         )
-        self.pars.zeta = zeta_mat
+            self.pars.zeta = zeta_mat
 
         self.pars.rho = rho
         self.pars.gamma = gamma
@@ -317,4 +326,4 @@ class ESN:
         """Print the contents of the `pars` object of the ESN model."""
         table = self.pars.table()
         table.title = "ESN"
-        console.print()
+        console.print(table)

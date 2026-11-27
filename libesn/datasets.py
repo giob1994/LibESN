@@ -3,6 +3,7 @@ Generate some basic datasets for testing.
 """
 
 import numpy as np
+from numba import njit
 
 def mackey_glass(beta, gamma, tau, n, initial_condition, dt, total_time):
     """
@@ -35,6 +36,21 @@ def mackey_glass(beta, gamma, tau, n, initial_condition, dt, total_time):
 
     return x
 
+@njit
+def nb_mackey_glass(beta, gamma, tau, n, initial_condition, dt, total_time):
+    """JIT-compiled Mackey-Glass simulation (same output as `mackey_glass`)."""
+    num_steps = int(total_time / dt)
+
+    x = np.zeros(num_steps)
+    x[0] = initial_condition
+
+    for t in range(1, num_steps):
+        x_delayed = x[max(0, t - int(tau / dt))]
+        x_dot = (beta * x_delayed) / (1 + x_delayed ** n) - gamma * x[t - 1]
+        x[t] = x[t - 1] + x_dot * dt
+
+    return x
+
 def lorenz(sigma, rho, beta, initial_condition, dt, total_time):
     """
     Simulate the Lorenz attractor.
@@ -58,6 +74,25 @@ def lorenz(sigma, rho, beta, initial_condition, dt, total_time):
     data[0] = initial_condition
 
     # Simulation loop
+    for t in range(1, num_steps):
+        x, y, z = data[t - 1]
+
+        dx_dt = sigma * (y - x)
+        dy_dt = x * (rho - z) - y
+        dz_dt = x * y - beta * z
+
+        data[t] = data[t - 1] + np.array([dx_dt, dy_dt, dz_dt]) * dt
+
+    return data
+
+@njit
+def nb_lorenz(sigma, rho, beta, initial_condition, dt, total_time):
+    """JIT-compiled Lorenz attractor simulation (same output as `lorenz`)."""
+    num_steps = int(total_time / dt)
+
+    data = np.zeros((num_steps, 3))
+    data[0] = initial_condition
+
     for t in range(1, num_steps):
         x, y, z = data[t - 1]
 

@@ -217,10 +217,10 @@ def generate(
 
     This function will call a specific implementation based on `map`:	
 
-    + If `map` is `np.tanh`, the states will be collected using JIT-compiled `nb_iterate_state_tanh`.
-    + If `map` is `libesn.ufuncs.identity` or `libesn.ufuncs.nb_identity`, the states 
-        will be collected using JIT-compiled `nb_iterate_state_linear`.
-    + If `map` is another generic function, the states will be collected using `iterate_state`.
+    + If `map` is `np.tanh`, the states will be collected using the batched JIT-compiled `nb_generate_tanh`.
+    + If `map` is `libesn.ufuncs.identity` or `libesn.ufuncs.nb_identity`, the states
+        will be collected using the batched JIT-compiled `nb_generate_linear`.
+    + If `map` is another generic function, the states will be collected in a loop using `iterate_state`.
     """
     # Flatten
     # states = np.atleast_2d(states)
@@ -245,23 +245,73 @@ def generate(
 
     # indices
     if states_slice is None:
-        states_slice = range(start, T, stride)
+        starts = np.arange(start, T, stride, dtype=np.int64)
     else:
         assert type(states_slice) in (tuple, list, range), "states_slice is not a tuple, list or range"
+        starts = np.asarray(list(states_slice), dtype=np.int64)
+        assert len(starts) >= 1 and starts.min() >= 0 and starts.max() < T, "states_slice indices out of range"
 
     # generate
-    Xg = np.empty((len(states_slice), N, length))
-    for i, t in enumerate(states_slice):
-        # autostates
-        its = iter_state(
-            state=states[t,:], 
-            length=length, 
-            map=map, 
-            A=A, D=D, zeta=zeta, 
-            rho=rho, gamma=gamma, leak=leak,
-        )
-        #Xg[i,:,:] = np.reshape(its, (N, length))
-        Xg[i,:,:] = its.T
+    if map == np.tanh:
+        # batched JIT: all start states iterated in a single compiled call
+        return nb_generate_tanh(states, length, D, A, zeta, rho, gamma, leak, starts)
+    elif map == identity or map == nb_identity:
+        return nb_generate_linear(states, length, D, A, zeta, rho, gamma, leak, starts)
+    else:
+        Xg = np.empty((len(starts), N, length))
+        for i, t in enumerate(starts):
+            # autostates
+            its = iter_state(
+                state=states[t,:],
+                length=length,
+                map=map,
+                A=A, D=D, zeta=zeta,
+                rho=rho, gamma=gamma, leak=leak,
+            )
+            Xg[i,:,:] = its.T
+
+        return Xg
+
+@njit
+def nb_generate_tanh(states, length, D, A, zeta, rho, gamma, leak, starts):
+    r"""
+    Batched JIT-compiled version of `generate` for `map=np.tanh`: iterates the
+    autonomous state equation from every start index in `starts` in a single
+    compiled call. `D` is the N x (N+1) iteration matrix `C @ W.T`.
+    """
+    n = len(starts)
+    N = A.shape[0]
+    Xg = np.empty((n, N, length))
+
+    d0 = gamma * D[:,0]
+    rAgD = rho * A + gamma * D[:,1:]
+
+    for i in range(n):
+        s = states[starts[i], :]
+        Xg[i,:,0] = leak * s + (1-leak) * np.tanh(rAgD @ s + d0 + zeta)
+        for t in range(1, length):
+            Xg[i,:,t] = leak * Xg[i,:,t-1] + (1-leak) * np.tanh(rAgD @ Xg[i,:,t-1] + d0 + zeta)
+
+    return Xg
+
+@njit
+def nb_generate_linear(states, length, D, A, zeta, rho, gamma, leak, starts):
+    r"""
+    Batched JIT-compiled version of `generate` for a linear (identity) map.
+    See `nb_generate_tanh`.
+    """
+    n = len(starts)
+    N = A.shape[0]
+    Xg = np.empty((n, N, length))
+
+    d0 = gamma * D[:,0]
+    rAgD = rho * A + gamma * D[:,1:]
+
+    for i in range(n):
+        s = states[starts[i], :]
+        Xg[i,:,0] = leak * s + (1-leak) * (rAgD @ s + d0 + zeta)
+        for t in range(1, length):
+            Xg[i,:,t] = leak * Xg[i,:,t-1] + (1-leak) * (rAgD @ Xg[i,:,t-1] + d0 + zeta)
 
     return Xg
 

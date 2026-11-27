@@ -2,6 +2,7 @@ import warnings
 from typing import Type, Union
 
 import numpy as np
+import scipy.sparse.linalg
 from scipy.linalg import block_diag
 
 def __cast_float_or_none(x: Union[float, Type[None]]) -> Union[float, Type[None]]:
@@ -75,13 +76,13 @@ def matrixGenerator(
     elif dist == 'uniform':
         rndmat = rng.uniform(low=-1, high=1, size=shape)
     elif dist == 'orthogonal':
-        rndmat = np.linalg.svd(rng.standard_normal(size=shape))[0]
+        # QR is much cheaper than a full SVD and yields an orthogonal matrix
+        rndmat = np.linalg.qr(rng.standard_normal(size=shape))[0]
         normalize = None # force no normalization
     elif dist  == 'takens':
         N1, N2 = shape
-        M = 1
-        if not options is None:
-            M = options.get("M")
+        M = 1 if options is None else options.get("M", 1)
+        assert type(M) is int and M >= 1, "options['M'] must be a positive integer"
         if N1 == N2:
             rndmat = np.eye((N1-1))
             rndmat = np.hstack((rndmat, np.zeros((N1-1, 1))))
@@ -97,13 +98,12 @@ def matrixGenerator(
         normalize = None # force no normalization
     elif dist  == 'takens_exp':
         N1, N2 = shape
-        M = 1
-        if not options is None:
-            M = options.get("M")
+        M = 1 if options is None else options.get("M", 1)
+        assert type(M) is int and M >= 1, "options['M'] must be a positive integer"
         if N1 == N2:
             for j in range(1,M + 1):
                 rndmat = np.eye((N1-1))
-                np.fill_diagonal(rndmat, np.exp(-np.random.uniform(low=1, high=M, size=(1,1))*np.array(range(1,N1))))
+                np.fill_diagonal(rndmat, np.exp(-rng.uniform(low=1, high=M, size=(1,1))*np.array(range(1,N1))))
                 rndmat = np.hstack((rndmat, np.zeros((N1-1, 1))))
                 rndmat = np.vstack((np.zeros((1, N1)), rndmat))
                 if j == 1:
@@ -115,16 +115,15 @@ def matrixGenerator(
             rndmat = np.hstack((1, np.zeros(N1-1)))
             rndmat = np.atleast_2d(rndmat).T
             id_matrix = np.eye(M)
-            np.fill_diagonal(id_matrix, np.random.uniform(low=0, high=1, size=(1,M)))
+            np.fill_diagonal(id_matrix, rng.uniform(low=0, high=1, size=(1,M)))
             rndmat = np.kron(id_matrix, rndmat)
         else:
             raise ValueError("Shape not comformable to Takens form")
         normalize = None # force no normalization
     elif dist == 'takens_augment':
         N1, N2 = shape
-        M = 1
-        if not options is None:
-            M = options.get("M")
+        M = 1 if options is None else options.get("M", 1)
+        assert type(M) is int and M >= 1, "options['M'] must be a positive integer"
         if N1 == N2:
             rndmat = np.zeros((M*N1, M*N1))
             for m in range(M):
@@ -158,7 +157,7 @@ def matrixGenerator(
     # Sparsify
     sparsity = __cast_float_or_none(sparsity)
 
-    if not sparsity is None and dist in ('ortho', 'takens', 'takens_exp', 'takens_augment'):
+    if not sparsity is None and dist in ('orthogonal', 'takens', 'takens_exp', 'takens_augment'):
         raise ValueError(f"measure '{dist}' does not support sparsity")
     
     if not sparsity is None:
@@ -170,16 +169,28 @@ def matrixGenerator(
     # Normalize
     if not normalize is None:
         if normalize in ['eigen', 'eig']:
-            rndmat /= np.max(np.abs(np.linalg.eigvals(rndmat)))
+            # spectral radius: full eigendecomposition for small matrices,
+            # single dominant eigenvalue (Arnoldi) for large ones
+            if min(rndmat.shape) > 200:
+                try:
+                    nrm = np.max(np.abs(scipy.sparse.linalg.eigs(
+                        rndmat, k=1, which='LM', return_eigenvectors=False)))
+                except Exception:
+                    nrm = np.max(np.abs(np.linalg.eigvals(rndmat)))
+            else:
+                nrm = np.max(np.abs(np.linalg.eigvals(rndmat)))
         elif normalize == 'sv':
-            rndmat /= np.max(np.linalg.svd(rndmat)[1])
+            nrm = np.max(np.linalg.svd(rndmat, compute_uv=False))
         elif normalize == 'norm2':
-            rndmat /= np.linalg.norm(rndmat, ord=2)
+            nrm = np.linalg.norm(rndmat, ord=2)
         elif normalize in ['max', 'normS']:
-            rndmat /= np.linalg.norm(rndmat, ord=np.inf)
-        elif normalize == 'frobenius':
-            rndmat /= np.linalg.norm(rndmat, ord='fro')
+            nrm = np.linalg.norm(rndmat, ord=np.inf)
+        elif normalize in ['fro', 'frobenius']:
+            nrm = np.linalg.norm(rndmat, ord='fro')
         else:
             raise ValueError("Unknown normalization")
+        if not np.isfinite(nrm) or nrm == 0:
+            raise ValueError(f"Cannot normalize matrix with '{normalize}': norm is {nrm} (zero or non-finite matrix)")
+        rndmat /= nrm
 
     return rndmat
