@@ -66,6 +66,7 @@ def autonomousForecast(
     
     # Shape checks
     assert fit['W'].shape[0] == model.pars.N+1, "fit['W'] and ESN state dimensions are not compatible"
+    assert fit['W'].shape[1] == model.pars.K, "autonomousForecast requires W mapping states to inputs (K columns), e.g. from a self-driven fit"
     W = fit['W']
 
     # forecast

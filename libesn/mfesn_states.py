@@ -99,7 +99,8 @@ def mf_dt_states_to_matrix(states, ref_dates, states_join, states_lags=None):
             mf_X_dates.append(pd.to_datetime(cpdl_j))
 
     elif states_join == "lagstack":
-        mf_X = np.full((len(ref_dates), int(sum(N * (1 + states_lags)))), np.nan)
+        lags = [int(l) for l in states_lags]
+        mf_X = np.full((len(ref_dates), int(sum(n * (1 + l) for n, l in zip(N, lags)))), np.nan)
         mf_X_dates = []
 
         # High-frequency states are stacked with lags, i.e. for each frequency
@@ -109,6 +110,7 @@ def mf_dt_states_to_matrix(states, ref_dates, states_join, states_lags=None):
         for j, Xj in enumerate(states):
             kt = 0
             cpdl_j = []
+            block_w = N[j] * (1 + lags[j])
             for t, lf_date_t in enumerate(ref_dates):
                 cpd, kt = closest_past_date(Xj.index, lf_date_t, cutoff=kt)
                 mf_X[t,p:(p + N[j])] = np.squeeze(Xj.loc[cpd])
@@ -116,11 +118,13 @@ def mf_dt_states_to_matrix(states, ref_dates, states_join, states_lags=None):
                 cpdl_j.append(cpd)
                 # lags
                 q = p + N[j]
-                for l in range(states_lags[j]):
-                    cpd_lag = Xj.index[kt-l-1]
-                    mf_X[t,q:(q + N[j])] = np.squeeze(Xj.loc[cpd_lag])
+                for l in range(lags[j]):
+                    if kt - l - 1 >= 0:
+                        cpd_lag = Xj.index[kt-l-1]
+                        mf_X[t,q:(q + N[j])] = np.squeeze(Xj.loc[cpd_lag])
+                    # else: leave NaN (not enough history)
                     q += N[j]
-            p += q
+            p += block_w
             # save alignment dates
             mf_X_dates.append(pd.to_datetime(cpdl_j))
 

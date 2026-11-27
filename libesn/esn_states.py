@@ -44,6 +44,12 @@ def states(input, map, A, C, zeta, rho=1, gamma=1, leak=0, init=None):
     + If `map` is another generic function, the states will be collected using `collect_states`.
     """
 
+    # Flatten input to 2D column matrix if needed
+    input = np.asarray(input, dtype=float)
+    if input.ndim == 1:
+        input = input[:, None]
+    assert input.ndim == 2, "input must be a 1D or 2D array"
+
     A_shape = A.shape
     C_shape = C.shape
     zeta_shape = zeta.shape
@@ -52,7 +58,7 @@ def states(input, map, A, C, zeta, rho=1, gamma=1, leak=0, init=None):
     assert A_shape[0] == A_shape[1], "A matrix is not square"
     assert C_shape[0] == A_shape[0], "A and C matrices are not compatible"
     assert zeta_shape[0] == A_shape[0], "A and zeta are not compatible"
-    assert C_shape[1] == input.shape[1]
+    assert C_shape[1] == input.shape[1], "C and input are not compatible"
 
     # Coefficient checks
     assert rho >= 0
@@ -241,7 +247,7 @@ def generate(
     if states_slice is None:
         states_slice = range(start, T, stride)
     else:
-        assert type(states_slice in [tuple, list, range]), "states_slice is not a tuple, list or range"
+        assert type(states_slice) in (tuple, list, range), "states_slice is not a tuple, list or range"
 
     # generate
     Xg = np.empty((len(states_slice), N, length))
@@ -321,10 +327,11 @@ def nb_iterate_state_tanh(state, length, A, D, zeta, rho, gamma, leak):
 
     X = np.empty((T, N))
 
-    # Compacted state matrix
-    d0 = D[:,0]
+    # Compacted state matrix (D is N x (N+1): first column is the intercept term,
+    # gamma scales the whole feedback input, cf. generic iterate_state)
+    d0 = gamma * D[:,0]
     rAgD = rho * A + gamma * D[:,1:]
-    
+
     X[0,:] = leak * state + (1-leak) * np.tanh(rAgD @ state + d0 + zeta)
     for t in range(1, T):
         X[t,:] = leak * X[t-1,:] + (1-leak) * np.tanh(rAgD @ X[t-1,:] + d0 + zeta)
@@ -338,12 +345,14 @@ def nb_iterate_state_linear(state, length, A, D, zeta, rho, gamma, leak):
 
     X = np.empty((T, N))
 
-    # Compacted state matrix
-    rAgD = rho*A + gamma*D
-    
-    X[0,:] = leak * state + (1-leak) * (rAgD @ state + zeta)
+    # Compacted state matrix (D is N x (N+1): first column is the intercept term,
+    # gamma scales the whole feedback input, cf. generic iterate_state)
+    d0 = gamma * D[:,0]
+    rAgD = rho*A + gamma*D[:,1:]
+
+    X[0,:] = leak * state + (1-leak) * (rAgD @ state + d0 + zeta)
     for t in range(1, T):
-        X[t,:] = leak * X[t-1,:] + (1-leak) * (rAgD @ X[t-1,:] + zeta)
+        X[t,:] = leak * X[t-1,:] + (1-leak) * (rAgD @ X[t-1,:] + d0 + zeta)
 
     return X
 

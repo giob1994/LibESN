@@ -2,6 +2,8 @@ from typing import Union
 
 import numpy as np
 from numpy import linalg as npLA
+import scipy.linalg
+import scipy.optimize
 # from numba import njit
 from cvxopt import matrix as cvx_matrix
 from cvxopt import solvers as cvx_solvers
@@ -87,7 +89,7 @@ class ridgeFit(esnFitMethod):
         # handle steps
         if not type(step) is int:
             raise ValueError("steps must be an integer or a tuple, list or range of integers")
-        assert step >= 0, "step must be a non-negative integer"
+        assert step >= 1, "step must be a positive integer"
 
         # collect states
         model_states = states(
@@ -372,48 +374,146 @@ def ridge(X: np.ndarray, Y: np.ndarray, Lambda=None):
     The output `W` is a $(N+1) \times M$ matrix given by $W := (a, \tilde{W})$.
     """
     # sanity checks
+    X = np.asarray(X, dtype=float)
+    Y = np.asarray(Y, dtype=float)
+    if X.ndim == 1:
+        X = X[:, None]
+    if Y.ndim == 1:
+        Y = Y[:, None]
     Tx, Kx = X.shape
     Ty, _  = Y.shape
     assert Tx == Ty, "Shapes of X and Y non compatible"
 
-    L = np.array(0) if Lambda is None else Lambda
+    L = np.asarray(0.0) if Lambda is None else np.asarray(Lambda, dtype=float)
 
     # Regression matrices
     if L.shape == ():
-        # Lambda is a scalar 
+        # Lambda is a scalar
+        if L < 0:
+            raise ValueError("Lambda must be nonnegative")
         if L < 1e-12:
             V = np.hstack((np.ones((Tx, 1)), X))
             res = np.linalg.lstsq(V, Y, rcond=None)
             W = res[0]
         else:
-            W = np.linalg.solve(((X.T @ X / Tx) + L * np.eye(Kx)), (X.T @ Y / Ty))
-            a = np.mean(Y.T, axis=1) - W.T @ np.mean(X.T, axis=1).T
+            G = (X.T @ X / Tx)
+            G.flat[::Kx + 1] += float(L)  # in-place diagonal add, avoids materializing eye(Kx)
+            W = _solve_spd(G, (X.T @ Y / Ty))
+            a = np.mean(Y, axis=0) - np.mean(X, axis=0) @ W
             W = np.vstack((a, W))
     else:
+        G = (X.T @ X / Tx)
         if len(L.shape) == 1:
-            assert len(L) == Kx, f"Lambda is not scalar, vector or 2D matrix with Gram shape ({Kx},{Kx}), found shape {Lambda.shape}"
-            L = np.diag(L)
+            assert len(L) == Kx, f"Lambda is not scalar, vector or 2D matrix with Gram shape ({Kx},{Kx}), found shape {L.shape}"
+            if np.min(L) < 0:
+                raise ValueError("Lambda must be nonnegative")
+            G.flat[::Kx + 1] += L  # in-place diagonal add, avoids materializing diag(L)
         else:
-            assert L.shape == (Kx, Kx), f"Lambda is not scalar, vector or 2D matrix with Gram shape ({Kx},{Kx}), found shape {Lambda.shape}"
-        W = np.linalg.solve(((X.T @ X / Tx) + L), (X.T @ Y / Ty))
-        a = np.mean(Y.T, axis=1) - W.T @ np.mean(X.T, axis=1).T
+            assert L.shape == (Kx, Kx), f"Lambda is not scalar, vector or 2D matrix with Gram shape ({Kx},{Kx}), found shape {L.shape}"
+            G = G + L
+        W = _solve_spd(G, (X.T @ Y / Ty))
+        a = np.mean(Y, axis=0) - np.mean(X, axis=0) @ W
         W = np.vstack((a, W))
 
     return W
 
-# @njit
-def jit_ridge(X: np.ndarray, Y: np.ndarray, L: np.ndarray):
+def _solve_spd(A: np.ndarray, B: np.ndarray) -> np.ndarray:
     """
-    JIT-compiled ridge regression. Will yield a matrix `W` of estimated regression coefficients.
-    
-    Note that this function only supports the case where `Lambda` is a scalar.
+    Solve A W = B for symmetric positive (semi-)definite A via Cholesky,
+    falling back to SVD-based least squares if the Cholesky factorization fails.
     """
-    T, K = X.shape
-    W = np.linalg.solve(((X.T @ X / T) + L * np.eye(K)), (X.T @ Y / T))
-    a = np.mean(Y.T, axis=1) - W.T @ np.mean(X.T, axis=1).T
-    W = np.vstack((a, W))
+    try:
+        c = scipy.linalg.cho_factor(A, lower=True)
+        return scipy.linalg.cho_solve(c, B)
+    except npLA.LinAlgError:
+        return np.linalg.lstsq(A, B, rcond=None)[0]
 
-    return W
+def jit_ridge(X: np.ndarray, Y: np.ndarray, L) -> np.ndarray:
+    """
+    Ridge regression, thin wrapper around `ridge` supporting a scalar `L`.
+    (Kept for backward compatibility; the solve is Cholesky-based, see `ridge`.)
+    """
+    return ridge(X, Y, Lambda=L)
+
+## CV helpers ---------------------------------------------------------------
+# Precompute per-fold sufficient statistics so that each penalty evaluation
+# only requires assembling (Gram + Lambda) and solving, instead of rebuilding
+# Gram matrices from the raw data at every objective call.
+
+def _cv_folds_prep(X_cv: np.ndarray, Y_cv: np.ndarray, tscv) -> list:
+    folds = []
+    for train_idx, test_idx in iter(tscv):
+        Xtr = X_cv[train_idx, :]
+        Ytr = Y_cv[train_idx, :]
+        Ttr = len(train_idx)
+        folds.append((
+            Xtr.T @ Xtr / Ttr,          # Gram / T
+            Xtr.T @ Ytr / Ttr,          # cross / T
+            Xtr.mean(axis=0),
+            Ytr.mean(axis=0),
+            np.hstack([np.ones((len(test_idx), 1)), X_cv[test_idx, :]]),
+            Y_cv[test_idx, :],
+        ))
+    return folds
+
+def _cv_rss_from_folds(folds: list, diag_penalty: np.ndarray) -> float:
+    rss = 0.0
+    for G, B, mx, my, Vte, Yte in folds:
+        K = G.shape[0]
+        G = G.copy()
+        G.flat[::K + 1] += diag_penalty
+        Ws = _solve_spd(G, B)
+        W = np.vstack([my - mx @ Ws, Ws])
+        r = Yte - Vte @ W
+        rss += float(np.sum(r * r))
+    return rss
+
+def _cv_rss_scalar(folds: list, lam: float) -> float:
+    lam = float(np.asarray(lam).squeeze())
+    return _cv_rss_from_folds(folds, np.full(folds[0][0].shape[0], lam))
+
+def _cv_rss_block(folds: list, lam_vec, N) -> float:
+    N = np.asarray(N).astype(int)
+    l = np.repeat(np.asarray(lam_vec, dtype=float).squeeze(), N)
+    return _cv_rss_from_folds(folds, l)
+
+def _grid_search_scalar(folds: list, lo=-9, hi=5, n=41, refine=True):
+    """Deterministic log-grid search for a scalar ridge penalty, with optional
+    bounded Brent refinement on the log10 scale around the best grid point."""
+    grid = np.logspace(lo, hi, int(n))
+    rss = np.array([_cv_rss_scalar(folds, g) for g in grid])
+    i = int(np.argmin(rss))
+    best_lam, best_rss = float(grid[i]), float(rss[i])
+    result = {'grid': grid, 'rss': rss, 'i': i}
+    if refine and 0 < i < len(grid) - 1:
+        res = scipy.optimize.minimize_scalar(
+            lambda z: _cv_rss_scalar(folds, 10.0 ** z),
+            bounds=(np.log10(grid[i - 1]), np.log10(grid[i + 1])),
+            method='bounded',
+            options={'xatol': 1e-4},
+        )
+        result['refine'] = res
+        if res.fun < best_rss:
+            best_lam, best_rss = float(10.0 ** res.x), float(res.fun)
+    result['rss_best'] = best_rss
+    return best_lam, result
+
+def _grid_search_block(folds: list, N, lo=-9, hi=5, n=41, sweeps=2):
+    """Deterministic coordinate-wise log-grid search for a per-model (block) ridge
+    penalty vector of length len(N)."""
+    grid = np.logspace(lo, hi, int(n))
+    N = np.asarray(N).astype(int)
+    lam = np.full(len(N), 10.0 ** ((lo + hi) / 2.0))
+    for _ in range(int(sweeps)):
+        for j in range(len(N)):
+            best_rss, best_v = np.inf, lam[j]
+            for v in grid:
+                lam[j] = v
+                r = _cv_rss_block(folds, lam, N)
+                if r < best_rss:
+                    best_rss, best_v = r, v
+            lam[j] = best_v
+    return lam, {'grid': grid, 'sweeps': sweeps, 'rss_best': best_rss}
 
 # @njit
 # def jit_tikhonov(X: np.ndarray, Y: np.ndarray, L: np.ndarray):
@@ -476,7 +576,7 @@ class ridgeCV:
         # handle steps
         if not type(step) is int:
             raise ValueError("steps must be an integer or a tuple, list or range of integers")
-        assert step >= 0, "step must be a non-negative integer"
+        assert step >= 1, "step must be a positive integer"
 
         # collect states
         model_states = states(
@@ -503,42 +603,51 @@ class ridgeCV:
             max_train_size=max_train_size,
             overlap=overlap,
         )
-        iter_tscv = iter(tscv)
+
+        # precompute per-fold sufficient statistics (Gram/cross products),
+        # so each penalty evaluation only requires a solve
+        folds = _cv_folds_prep(X0_cv, Y_cv, tscv)
 
         # objective function
         def cv_obj(cv_lambda):
-            # Lambda = np.exp(cv_lambda)
-            Lambda = cv_lambda
-
-            cv_RSS = 0
-            for train_idx, test_idx in iter_tscv:
-                W = jit_ridge(X=X0_cv[train_idx,:], Y=Y_cv[train_idx,:], L=Lambda)
-                residuals = Y_cv[test_idx] - np.hstack([np.ones((len(test_idx), 1)), X0_cv[test_idx,:]]) @ W
-                cv_RSS += np.sum(np.square(residuals))
-
-            return cv_RSS
+            return _cv_rss_scalar(folds, cv_lambda)
 
         # optimization
-        problem = FunctionalProblem(
-            1,
-            cv_obj,
-            x0=np.array([1e-2]),
-            xl=np.array([1e-9]),
-            xu=np.array([1e5])
-        )
+        optim = 'grid' if not 'optim' in kwargs.keys() else kwargs['optim']
+        lam_lo = kwargs.get('lam_lo', -9)
+        lam_hi = kwargs.get('lam_hi', 5)
+        lam_n = kwargs.get('lam_n', 41)
 
-        result = minimize(
-            problem, 
-            PatternSearch(n_sample_points=50), 
-            #get_termination("n_eval", 500),
-            #get_termination("time", "00:01:00"),
-            #get_termination("ftol", 1e-8),
-            verbose=False, 
-            seed=1203477
-        )
+        if optim == 'grid':
+            cvLambda, result = _grid_search_scalar(folds, lo=lam_lo, hi=lam_hi, n=lam_n)
+        elif optim == 'scipy':
+            res = scipy.optimize.minimize(
+                fun=lambda z: cv_obj(10.0 ** z[0]),
+                x0=np.array([np.log10(1e-2)]),
+                bounds=[(lam_lo, lam_hi)],
+                method='L-BFGS-B',
+            )
+            cvLambda = float(10.0 ** res.x[0])
+            result = res
+        elif optim == 'pymoo':
+            problem = FunctionalProblem(
+                1,
+                cv_obj,
+                x0=np.array([1e-2]),
+                xl=np.array([10.0 ** lam_lo]),
+                xu=np.array([10.0 ** lam_hi])
+            )
 
-        # output
-        cvLambda = result.X[0]
+            result = minimize(
+                problem,
+                PatternSearch(n_sample_points=50),
+                verbose=False,
+                seed=1203477
+            )
+
+            cvLambda = result.X[0]
+        else:
+            raise ValueError("Unknown optimization method selected")
 
         return({
             'model': "ESN",
@@ -546,6 +655,7 @@ class ridgeCV:
             'cvLambda': cvLambda,
             'result': result,
             # additional info
+            'optim': optim,
             'init': init,
             'burnin': burnin,
         })
@@ -617,6 +727,11 @@ class ridgeCV:
         X0 = model_states[burnin:,]
         Y = Y[burnin:,]
 
+        optim = 'grid' if not 'optim' in kwargs.keys() else kwargs['optim']
+        lam_lo = kwargs.get('lam_lo', -9)
+        lam_hi = kwargs.get('lam_hi', 5)
+        lam_n = kwargs.get('lam_n', 41)
+
         cv_lambdas = []
         cv_results = []
         for s in steps:
@@ -632,43 +747,49 @@ class ridgeCV:
                 max_train_size=max_train_size,
                 overlap=overlap,
             )
-            iter_tscv = iter(tscv)
+
+            # precompute per-fold sufficient statistics
+            folds = _cv_folds_prep(X0_cv, Y_cv, tscv)
 
             # objective function
             def cv_obj(cv_lambda):
-                # Lambda = np.exp(cv_lambda)
-                Lambda = cv_lambda
-
-                cv_RSS = 0
-                for train_idx, test_idx in iter_tscv:
-                    W = jit_ridge(X=X0_cv[train_idx,:], Y=Y_cv[train_idx,:], L=Lambda)
-                    residuals = Y_cv[test_idx] - np.hstack([np.ones((len(test_idx), 1)), X0_cv[test_idx,:]]) @ W
-                    cv_RSS += np.sum(np.square(residuals))
-
-                return cv_RSS
+                return _cv_rss_scalar(folds, cv_lambda)
 
             # optimization
-            problem = FunctionalProblem(
-                1,
-                cv_obj,
-                x0=np.array([1e-2]),
-                xl=np.array([1e-9]),
-                xu=np.array([1e5])
-            )
+            if optim == 'grid':
+                cvLambda_s, result_s = _grid_search_scalar(folds, lo=lam_lo, hi=lam_hi, n=lam_n)
+            elif optim == 'scipy':
+                res = scipy.optimize.minimize(
+                    fun=lambda z: cv_obj(10.0 ** z[0]),
+                    x0=np.array([np.log10(1e-2)]),
+                    bounds=[(lam_lo, lam_hi)],
+                    method='L-BFGS-B',
+                )
+                cvLambda_s = float(10.0 ** res.x[0])
+                result_s = res
+            elif optim == 'pymoo':
+                problem = FunctionalProblem(
+                    1,
+                    cv_obj,
+                    x0=np.array([1e-2]),
+                    xl=np.array([10.0 ** lam_lo]),
+                    xu=np.array([10.0 ** lam_hi])
+                )
 
-            result = minimize(
-                problem, 
-                PatternSearch(n_sample_points=50), 
-                #get_termination("n_eval", 500),
-                #get_termination("time", "00:01:00"),
-                #get_termination("ftol", 1e-8),
-                verbose=False, 
-                seed=1203477
-            )
+                result_s = minimize(
+                    problem,
+                    PatternSearch(n_sample_points=50),
+                    verbose=False,
+                    seed=1203477
+                )
+
+                cvLambda_s = result_s.X[0]
+            else:
+                raise ValueError("Unknown optimization method selected")
 
             # output
-            cv_lambdas.append(result.X[0])
-            cv_results.append(result)
+            cv_lambdas.append(cvLambda_s)
+            cv_results.append(result_s)
 
         return({
             'model': "ESN",
@@ -728,7 +849,7 @@ class qpFit:
             map=model.pars.smap, 
             A=model.pars.A, C=model.pars.C, zeta=model.pars.zeta, 
             rho=model.pars.rho, gamma=model.pars.gamma, leak=model.pars.leak, 
-            inti=init
+            init=init
         )
 
         # slice burn-in periods
@@ -741,7 +862,7 @@ class qpFit:
         # outputs
         T = X0.shape[0]
         X = np.hstack((np.ones((T, 1)), X0))
-        Y_fit = W @ X
+        Y_fit = X @ W
         residuals = Y - Y_fit
         MSE = np.mean(np.square(residuals))
 
@@ -771,25 +892,30 @@ def qp(X: np.ndarray, Y: np.ndarray, G=None, h=None, A=None, b=None):
     Ty = Y.shape[0]
     assert Tx == Ty, "Shapes of X and Y non compatible"
 
+    cvx_solvers.options['show_progress'] = False
+
+    Y = np.asarray(Y, dtype=float)
+    if Y.ndim == 1:
+        Y = Y[:, None]
+
     V = np.hstack((np.ones((Tx, 1)), X))
     P = cvx_matrix(V.T @ V)
-    q = cvx_matrix(V.T @ Y)
 
-    if G is None and A is None:
-        W = cvx_solvers.qp(P, q)
-    elif not G is None and A is None:
-        G = cvx_matrix(G) 
-        h = cvx_matrix(h) 
-        W = cvx_solvers.qp(P, q, G=G, h=h)
-    elif G is None and not A is None:
-        A = cvx_matrix(A) 
-        b = cvx_matrix(b)
-        W = cvx_solvers.qp(P, q, A=A, b=b)
-    else:
-        G = cvx_matrix(G) 
-        h = cvx_matrix(h) 
-        A = cvx_matrix(A) 
-        b = cvx_matrix(b)
-        W = cvx_solvers.qp(P, q, G=G, h=h, A=A, b=b)
+    kwargs = {}
+    if not G is None:
+        kwargs['G'] = cvx_matrix(np.asarray(G, dtype=float))
+        kwargs['h'] = cvx_matrix(np.asarray(h, dtype=float))
+    if not A is None:
+        kwargs['A'] = cvx_matrix(np.asarray(A, dtype=float))
+        kwargs['b'] = cvx_matrix(np.asarray(b, dtype=float))
 
-    return W
+    # cvxopt qp minimizes (1/2) w' P w + q' w, so for least squares
+    # min ||V w - Y||^2 we need q = -V' Y (P = V' V); solve column-wise for multi-output Y
+    cols = []
+    for m in range(Y.shape[1]):
+        sol = cvx_solvers.qp(P, cvx_matrix(-(V.T @ Y[:, [m]])), **kwargs)
+        if sol['status'] != 'optimal':
+            raise RuntimeError(f"cvxopt qp failed with status '{sol['status']}'")
+        cols.append(np.array(sol['x'])[:, 0])
+
+    return np.column_stack(cols)

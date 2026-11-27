@@ -221,6 +221,7 @@ def mfDirectHighFreqForecast(
 
     # high-freq forecast
     hffor = []
+    mf_X_hff = None
     if terminal:
         # only forecast using the terminal state
         T = 1

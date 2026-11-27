@@ -12,7 +12,16 @@ from libesn.datautils import *
 from libesn.validation import *
 from libesn.datetime import *
 from libesn.esn_states import *
-from libesn.esn_fit import ridge, ridge_penalty_check
+from libesn.esn_fit import (
+    ridge,
+    ridge_penalty_check,
+    _solve_spd,
+    _cv_folds_prep,
+    _cv_rss_scalar,
+    _cv_rss_block,
+    _grid_search_scalar,
+    _grid_search_block,
+)
 from libesn.mfesn import MFESN
 from libesn.mfesn_states import mf_dt_states, mf_dt_states_to_matrix
 
@@ -232,9 +241,9 @@ class mfRidgeFit:
                         cpd, ks = closest_past_date(x_j.index, d, cutoff=ks)
                         # target date
                         tgd = Y_dates[i]
-                        # iterate states
-                        l_j = len(x_j.loc[cpd:tgd,])
-                        state_j = np.squeeze(x_j.loc[cpd,].to_numpy())
+                        # iterate states (row count via position arithmetic)
+                        l_j = int(x_j.index.searchsorted(tgd, side='right')) - ks
+                        state_j = np.squeeze(x_j.iloc[ks].to_numpy())
                         Xg_j = iter_state(
                             state=state_j,
                             length=l_j,
@@ -587,14 +596,14 @@ class mfRidgeCV:
         max_train_size = None if not 'max_train_size' in kwargs.keys() else kwargs['max_train_size']
         overlap = False if not 'overlap' in kwargs.keys() else kwargs['overlap']
         
-        optim = 'scipy' if not 'optim' in kwargs.keys() else kwargs['optim']
+        optim = 'grid' if not 'optim' in kwargs.keys() else kwargs['optim']
         
         verbose = False if not 'verbose' in kwargs.keys() else kwargs['verbose']
 
         # handle steps
         if not type(step) is int:
             raise ValueError("steps must be an integer or a tuple, list or range of integers")
-        assert step >= 0, "step must be a non-negative integer"
+        assert step >= 1, "step must be a positive integer"
         
         # states
         mf_model_states = mf_dt_states(
@@ -625,62 +634,48 @@ class mfRidgeCV:
             max_train_size=max_train_size,
             overlap=overlap,
         )
-        iter_tscv = iter(tscv)
+
+        # precompute per-fold sufficient statistics (Gram/cross products),
+        # so each penalty evaluation only requires a solve
+        Nmods = mfmodel.N
+        folds = _cv_folds_prep(mf_X0_cv, mf_Y_cv, tscv)
 
         # objective function
-        Nmods = mfmodel.N
-
         def cv_obj(cv_lambda):
-            # Lambda = np.exp(cv_lambda)
-            Lambda = cv_lambda
-
-            cv_RSS = 0
-            for train_idx, test_idx in iter_tscv:
-                W = jit_kron_mfridge(
-                    X=mf_X0_cv[train_idx,:], 
-                    Y=mf_Y_cv[train_idx,:], 
-                    Lambda=Lambda,
-                    N=Nmods,
-                )
-                residuals = mf_Y_cv[test_idx] - np.hstack([np.ones((len(test_idx), 1)), mf_X0_cv[test_idx,:]]) @ W
-                cv_RSS += np.sum(np.square(residuals))
-
-            return cv_RSS
-
-        # print(cv_obj([0.1, 0.1]))
+            return _cv_rss_block(folds, cv_lambda, Nmods)
 
         # optimization
-        if optim == "scipy":
-            lb = 1e-2*np.ones(len(Nmods))
-            ub = 1e9*np.ones(len(Nmods))
+        lam_lo = kwargs.get('lam_lo', -9)
+        lam_hi = kwargs.get('lam_hi', 5)
+        lam_n = kwargs.get('lam_n', 41)
 
+        if optim == "grid":
+            cvLambda, result = _grid_search_block(folds, Nmods, lo=lam_lo, hi=lam_hi, n=lam_n)
+
+        elif optim == "scipy":
             result = scipy_minimize(
-                fun=cv_obj,
-                x0=1e-2*np.ones(len(Nmods)),
-                bounds=tuple(zip(lb, ub)),
+                fun=lambda z: cv_obj(10.0 ** np.asarray(z)),
+                x0=np.log10(1e-2)*np.ones(len(Nmods)),
+                bounds=tuple(zip(lam_lo*np.ones(len(Nmods)), lam_hi*np.ones(len(Nmods)))),
                 method='L-BFGS-B',
-                options={'disp': verbose},
             )
 
             # output
-            cvLambda = result.x
+            cvLambda = 10.0 ** result.x
 
         elif optim == "pymoo":
             problem = FunctionalProblem(
                 len(Nmods),
                 cv_obj,
                 x0=1e-2*np.ones(len(Nmods)),
-                xl=1e-9*np.ones(len(Nmods)),
-                xu=1e5*np.ones(len(Nmods)),
+                xl=10.0**lam_lo*np.ones(len(Nmods)),
+                xu=10.0**lam_hi*np.ones(len(Nmods)),
             )
 
             result = minimize(
-                problem, 
-                PatternSearch(n_sample_points=50), 
-                #get_termination("n_eval", 500),
-                #get_termination("time", "00:01:00"),
-                #get_termination("ftol", 1e-8),
-                verbose=verbose, 
+                problem,
+                PatternSearch(n_sample_points=50),
+                verbose=verbose,
                 seed=1203477
             )
 
@@ -730,7 +725,7 @@ class mfRidgeCV:
         max_train_size = None if not 'max_train_size' in kwargs.keys() else kwargs['max_train_size']
         overlap = False if not 'overlap' in kwargs.keys() else kwargs['overlap']
         
-        optim = 'scipy' if not 'optim' in kwargs.keys() else kwargs['optim']
+        optim = 'grid' if not 'optim' in kwargs.keys() else kwargs['optim']
         
         verbose = False if not 'verbose' in kwargs.keys() else kwargs['verbose']
 
@@ -806,45 +801,39 @@ class mfRidgeCV:
                     max_train_size=max_train_size,
                     overlap=overlap,
                 )
-                iter_tscv = iter(tscv)
+
+                # precompute per-fold sufficient statistics
+                folds_k = _cv_folds_prep(mf_X0_k_cv, mf_Y_cv, tscv)
 
                 # objective function
                 def cv_obj_k(cv_lambda):
-                    # Lambda = np.exp(cv_lambda)
-                    Lambda = cv_lambda
-
-                    cv_RSS = 0
-                    for train_idx, test_idx in iter_tscv:
-                        W = jit_kron_mfridge(
-                            X=mf_X0_k_cv[train_idx,:], 
-                            Y=mf_Y_cv[train_idx,:], 
-                            Lambda=Lambda,
-                            N=Nmods,
-                        )
-                        residuals = mf_Y_cv[test_idx] - np.hstack([np.ones((len(test_idx), 1)), mf_X0_k_cv[test_idx,:]]) @ W
-                        cv_RSS += np.sum(np.square(residuals))
-
-                    return cv_RSS
-
-                # print(cv_obj([0.1, 0.1]))
+                    return _cv_rss_block(folds_k, cv_lambda, Nmods)
 
                 if verbose: print(f"[+] CV HF step: {s}.{k+1} of {max(steps)}.{freqratio}")
 
-                # optimization
-                if optim == "scipy":
-                    lb = 1e-2*np.ones(len(Nmods))
-                    ub = 1e9*np.ones(len(Nmods))
+                lam_lo = kwargs.get('lam_lo', -9)
+                lam_hi = kwargs.get('lam_hi', 5)
+                lam_n = kwargs.get('lam_n', 41)
 
+                # optimization
+                if optim == "grid":
+                    cvLambda_k, result_k = _grid_search_block(folds_k, Nmods, lo=lam_lo, hi=lam_hi, n=lam_n)
+
+                    # output
+                    cvLambda_s.append(cvLambda_k)
+                    result_s.append(result_k)
+
+                elif optim == "scipy":
                     result_k = scipy_minimize(
-                        fun=cv_obj_k,
-                        x0=1e-2*np.ones(len(Nmods)),
-                        bounds=tuple(zip(lb, ub)),
+                        fun=lambda z: cv_obj_k(10.0 ** np.asarray(z)),
+                        x0=np.log10(1e-2)*np.ones(len(Nmods)),
+                        bounds=tuple(zip(lam_lo*np.ones(len(Nmods)), lam_hi*np.ones(len(Nmods)))),
                         method='L-BFGS-B',
                         # options={'disp': 10 if verbose else -1},
                     )
 
                     # output
-                    cvLambda_s.append(result_k.x)
+                    cvLambda_s.append(10.0 ** result_k.x)
                     result_s.append(result_k)
 
                 elif optim == "pymoo":
@@ -852,17 +841,14 @@ class mfRidgeCV:
                         len(Nmods),
                         cv_obj_k,
                         x0=1e-2*np.ones(len(Nmods)),
-                        xl=1e-9*np.ones(len(Nmods)),
-                        xu=1e5*np.ones(len(Nmods)),
+                        xl=10.0**lam_lo*np.ones(len(Nmods)),
+                        xu=10.0**lam_hi*np.ones(len(Nmods)),
                     )
 
                     result_k = minimize(
-                        problem_k, 
-                        PatternSearch(n_sample_points=50), 
-                        #get_termination("n_eval", 500),
-                        #get_termination("time", "00:01:00"),
-                        #get_termination("ftol", 1e-8),
-                        verbose=verbose, 
+                        problem_k,
+                        PatternSearch(n_sample_points=50),
+                        verbose=verbose,
                         seed=1203477
                     )
 
@@ -900,6 +886,10 @@ def mfridge(X: np.ndarray, Y: np.ndarray, Lambda=None, N=None):
     Ridge regression for a multi-frequency setup i.e. if N is a 
     list of dimensions, and Lambda and N have the same length, then
     the final penalty is given by diag(kron(Lambda, rep(1, N)))
+
+    Implemented as a blockwise expansion of the penalty vector fed to the
+    shared `ridge` core (Cholesky-based solve with least-squares fallback,
+    in-place diagonal add -- no K x K penalty matrix is materialized).
     """
     # sanity checks
     Tx, Kx = X.shape
@@ -907,44 +897,31 @@ def mfridge(X: np.ndarray, Y: np.ndarray, Lambda=None, N=None):
     assert Tx == Ty, "Shapes of X and Y non compatible"
 
     if Lambda is None:
-        print("[-!-] mfridge() called with Lambda set to None!")
-        L = np.array(0)
-    else:
-        L = np.array(Lambda).squeeze()
+        return ridge(X, Y, Lambda=None)
+
+    L = np.asarray(Lambda, dtype=float).squeeze()
 
     if L.shape == ():
-        # Lambda is a scalar 
-        if L < 1e-12:
-            V = np.hstack((np.ones((Tx, 1)), X))
-            res = np.linalg.lstsq(V, Y, rcond=None)
-            W = res[0]
-        else:
-            W = np.linalg.solve(((X.T @ X / Tx) + L * np.eye(Kx)), (X.T @ Y / Ty))
-            a = np.mean(Y.T, axis=1) - W.T @ np.mean(X.T, axis=1).T
-            W = np.vstack((a, W))
-    elif not N is None:
+        # scalar penalty
+        return ridge(X, Y, Lambda=L)
+    elif L.ndim == 1:
+        if N is None:
+            # per-column penalty vector, handled directly by ridge
+            return ridge(X, Y, Lambda=L)
+        # per-model (block) penalty vector: expand to per-column
         N = np.array(N).astype(int)
-        assert len(Lambda) == len(N), "Lambda and N should have the same length"
+        assert len(L) == len(N), "Lambda and N should have the same length"
         assert np.min(N) > 0, "N should contain only positive integers"
         assert np.sum(N) == Kx, "Elements of N should sum up to the state dimension of X"
         l = np.concatenate([L[i] * np.ones(N[i]) for i in range(len(N))])
-        W = np.linalg.solve(((X.T @ X / Tx) + np.diag(l)), (X.T @ Y / Ty))
-        a = np.mean(Y.T, axis=1) - W.T @ np.mean(X.T, axis=1).T
-        W = np.vstack((a, W))
+        return ridge(X, Y, Lambda=l)
     else:
-        raise ValueError("Could not run ridge regression")
+        # full matrix penalty
+        return ridge(X, Y, Lambda=L)
 
-    return W
-
-# @njit
 def jit_kron_mfridge(X: np.ndarray, Y: np.ndarray, Lambda, N):
-    Tx = X.shape[0]
-    Ty = Y.shape[0]
-    L = np.array(Lambda)
-    N = np.array(N).astype(int)
-    l = np.concatenate([L[i] * np.ones(N[i]) for i in range(len(N))])
-    W = np.linalg.solve(((X.T @ X / Tx) + np.diag(l)), (X.T @ Y / Ty))
-    a = np.mean(Y.T, axis=1) - W.T @ np.mean(X.T, axis=1).T
-    W = np.vstack((a, W))
-    
-    return W
+    """
+    Blockwise (kron) multi-frequency ridge regression.
+    (Kept for backward compatibility; thin wrapper around `mfridge`.)
+    """
+    return mfridge(X, Y, Lambda=Lambda, N=N)

@@ -25,6 +25,11 @@ You can **[read the full documentation here!](https://rceconmodelling.github.io/
 <br>
 <sub>(The documentation is automatically built from the latest main commit using <b>[pdoc](https://github.com/mitmproxy/pdoc))</b></sub>
 
+For practical, end-to-end usage examples (single-frequency ESN and multi-frequency
+MFESN nowcasting/forecasting, including data preparation), see
+[practical usage examples](docs/practical-usage.md), migrated from the legacy
+toolbox that the library was spun off from.
+
 ## News
 
 + 09/07/2024 - First commit of `v0.2` refactoring. The following are breaking changes:

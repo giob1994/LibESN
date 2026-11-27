@@ -1,42 +1,53 @@
+import numpy as np
 import pandas as pd
+
+def _date_values(list_date):
+    """Sorted 1D numpy array of (datetime64 or numeric) values, plus a base-date caster."""
+    vals = np.asarray(list_date)
+    cast = np.datetime64 if np.issubdtype(vals.dtype, np.datetime64) else (lambda x: x)
+    return vals, cast
 
 def closest_past_date(list_date, base_date, cutoff=0, strict=False):
     """
-    list_date: collections of dates to compare.
-    base_date: reference date to compate to for closest match.
-    cutoff: cutoff index to reduce search array.
+    list_date: sorted collection of dates to compare (e.g. a pandas DatetimeIndex).
+    base_date: reference date to compare to for closest match.
+    cutoff: cutoff index to reduce search array (search is performed on list_date[cutoff:]).
+    strict: if True, only dates strictly before base_date are considered.
+
+    Returns the closest past (or contemporary, if strict=False) date and its
+    integer position in list_date. Implemented with binary search (O(log n)).
     """
-    #return min([i for i in list_date if i <= base_date], key=lambda x: abs(x - base_date)), 0
     assert type(strict) is bool, "strict must be a boolean"
-    try:
-        if strict:
-            d_min = min([i for i in list_date[cutoff:] if i < base_date], key=lambda x: abs(x - base_date))
-        else:
-            d_min = min([i for i in list_date[cutoff:] if i <= base_date], key=lambda x: abs(x - base_date))
-    except ValueError:
-        print(f"Error at: {base_date} with cutoff: {cutoff}")
-        raise ValueError
-    return d_min, list_date.get_loc(d_min)
-    
+    vals, cast = _date_values(list_date)
+    base = cast(base_date)
+
+    side = 'left' if strict else 'right'
+    j = int(np.searchsorted(vals[cutoff:], base, side=side)) - 1
+    if j < 0:
+        raise ValueError(f"No past date found at base_date {base_date} with cutoff {cutoff}")
+    i = j + cutoff
+    return list_date[i], i
 
 def closest_future_date(list_date, base_date, cutoff=None, strict=False):
     """
-    list_date: collections of dates to compare.
-    base_date: reference date to compate to for closest match.
-    cutoff: cutoff index to reduce search array.
-    strict: strict inequality in definition.
+    list_date: sorted collection of dates to compare (e.g. a pandas DatetimeIndex).
+    base_date: reference date to compare to for closest match.
+    cutoff: cutoff index to reduce search array (search is performed on list_date[:cutoff]).
+    strict: if True, only dates strictly after base_date are considered.
+
+    Returns the closest future (or contemporary, if strict=False) date and its
+    integer position in list_date. Implemented with binary search (O(log n)).
     """
-    #return min([i for i in list_date if i >= base_date], key=lambda x: abs(x - base_date)), 0
     assert type(strict) is bool, "strict must be a boolean"
-    try:
-        if strict:
-            d_min = min([i for i in list_date[:cutoff] if i > base_date], key=lambda x: abs(x - base_date))
-        else:
-            d_min = min([i for i in list_date[:cutoff] if i >= base_date], key=lambda x: abs(x - base_date))
-    except ValueError:
-        print(f"Error at: {base_date} with cutoff: {cutoff}")
-        raise ValueError
-    return d_min, list_date.get_loc(d_min)
+    vals, cast = _date_values(list_date)
+    base = cast(base_date)
+
+    hi = len(vals) if cutoff is None else int(cutoff)
+    side = 'right' if strict else 'left'
+    j = int(np.searchsorted(vals[:hi], base, side=side))
+    if j >= hi:
+        raise ValueError(f"No future date found at base_date {base_date} with cutoff {cutoff}")
+    return list_date[j], j
 
 def pd_infer_periods(freq, periods=10**3, scale=100):
     """
